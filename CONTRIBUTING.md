@@ -12,6 +12,10 @@ Thanks for helping out. BetterSim is a small project, so focused pull requests a
 - **`Sources/BetterSim/Features/`** holds one file per feature: captures, framing, touches, app previews, app actions, UserDefaults, location, network speed, build insights and the accessibility audit. These files don't depend on the UI.
 - **`Sources/BetterSim/App/`** holds the app delegate, the main `SimulatorModel` that the panel binds to, and preferences.
 - **`Sources/BetterSim/UI/`** holds the panel docked next to the Simulator, the overlay window, settings and the editors.
+- **`Monitor/`** holds the two Objective-C libraries that BetterSim loads into simulator apps. `build.sh` compiles them for the Simulator.
+  - `BetterSimNetworkMonitor.m` records URLSession requests.
+  - `BetterSimCamera.m` is the simulator camera: devices, sessions, previews, video frames, photos and scanning.
+  - `BetterSimCameraMovie.m` writes movies, and `BetterSimCameraPicker.m` is the screen that stands in for UIImagePickerController's camera.
 - **`Tests/BetterSimTests/`** holds the tests.
 
 BetterSim is a clean-room project. It is built only on Apple's public tools and APIs. Please don't contribute code, assets or text taken from other Simulator tools.
@@ -40,7 +44,7 @@ Most tests run anywhere. Five groups also run against a real simulator when you 
 - `BETTERSIM_SCRATCH_UDID=<udid>` changes settings, defaults, permissions, location and more.
 - `BETTERSIM_CLI_UDID=<udid>` runs the `bettersim` command-line tool against the device.
 - `BETTERSIM_NET_SCRATCH_UDID=<udid>` runs a small tool on the device with the network monitor loaded.
-- `BETTERSIM_CAMERA_SCRATCH_UDID=<udid>` runs a small tool on the device with the simulator camera loaded, streaming the test pattern.
+- `BETTERSIM_CAMERA_SCRATCH_UDID=<udid>` runs a small tool and a small app on the device with the simulator camera loaded, streaming the test pattern.
 
 Give each group its own throwaway device. They change the device, and groups that share one can trip each other up:
 
