@@ -1,8 +1,8 @@
 // BetterSim loads this into a simulator app through DYLD_INSERT_LIBRARIES when you turn on the simulator camera. The
 // Simulator has no camera, so AVFoundation is given a pretend one. Capture sessions that use it receive the frames
 // BetterSim streams from the Mac to 127.0.0.1:$BETTERSIM_CAMERA_PORT, each a 4-byte big-endian length and a JPEG.
-// Preview layers, video data outputs, photo outputs and metadata outputs that scan codes work. Without that variable
-// the library does nothing.
+// Preview layers, video data outputs, movie file outputs, photo outputs, metadata outputs that scan codes and VisionKit's
+// DataScannerViewController work. Without that variable the library does nothing.
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
@@ -14,6 +14,7 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import "BetterSimSwizzle.h"
+#import "BetterSimCameraMovie.h"
 #import <arpa/inet.h>
 #import <netinet/in.h>
 #import <sys/socket.h>
@@ -231,6 +232,7 @@ static id BetterSimWeak(id object, const void *key) {
 - (void)setAutomaticallyEnablesLowLightBoostWhenAvailable:(BOOL)enabled { self.lowLightBoost = enabled; }
 - (BOOL)isVirtualDevice { return NO; }
 - (NSArray<AVCaptureDevice *> *)constituentDevices { return @[]; }
+- (AVCaptureDevice *)activePrimaryConstituentDevice { return nil; }
 - (AVCaptureColorSpace)activeColorSpace { return AVCaptureColorSpace_sRGB; }
 - (void)setActiveColorSpace:(AVCaptureColorSpace)space {}
 - (BOOL)isVideoHDREnabled { return NO; }
@@ -388,6 +390,18 @@ static BetterSimConnection *BetterSimConnectionFor(id owner, BOOL preview) {
 - (NSUInteger)hash { return (NSUInteger)(__bridge void *)self; }
 @end
 
+/// What a camera would say about its exposure. Apps work out how bright the scene is from these, and VisionKit's
+/// scanner crashes without them.
+static NSDictionary *BetterSimExif(void) {
+    return @{
+        (id)kCGImagePropertyExifFNumber: @1.8,
+        (id)kCGImagePropertyExifExposureTime: @(1.0 / BetterSimFrameRate),
+        (id)kCGImagePropertyExifISOSpeedRatings: @[@100],
+        (id)kCGImagePropertyExifBrightnessValue: @3,
+        (id)kCGImagePropertyExifExposureBiasValue: @0,
+    };
+}
+
 @interface BetterSimPhoto : AVCapturePhoto
 @property (nonatomic, strong) NSData *data;
 @property (nonatomic) CGImageRef image;
@@ -406,7 +420,7 @@ static BetterSimConnection *BetterSimConnectionFor(id owner, BOOL preview) {
 - (CGImageRef)previewCGImageRepresentation { return self.image; }
 - (CVPixelBufferRef)pixelBuffer { return self.buffer; }
 - (CVPixelBufferRef)previewPixelBuffer { return self.buffer; }
-- (NSDictionary<NSString *, id> *)metadata { return @{(NSString *)kCGImagePropertyOrientation: @1}; }
+- (NSDictionary<NSString *, id> *)metadata { return @{(NSString *)kCGImagePropertyOrientation: @1, (NSString *)kCGImagePropertyExifDictionary: BetterSimExif()}; }
 - (CMTime)timestamp { return self.time; }
 - (AVCaptureResolvedPhotoSettings *)resolvedSettings { return self.settings; }
 - (NSInteger)photoCount { return 1; }
@@ -500,6 +514,9 @@ static const void *BetterSimTypesKey = &BetterSimTypesKey;
 static const void *BetterSimInterestKey = &BetterSimInterestKey;
 static const void *BetterSimScanTimeKey = &BetterSimScanTimeKey;
 static const void *BetterSimScanBusyKey = &BetterSimScanBusyKey;
+static const void *BetterSimRecorderKey = &BetterSimRecorderKey;
+static const void *BetterSimMovieSettingsKey = &BetterSimMovieSettingsKey;
+static const void *BetterSimSoundTimeKey = &BetterSimSoundTimeKey;
 
 static NSLock *BetterSimLock;
 static NSHashTable<AVCaptureSession *> *BetterSimRunningSessions;
@@ -559,9 +576,24 @@ static void BetterSimRegisterLayer(AVCaptureVideoPreviewLayer *layer, AVCaptureS
     }
 }
 
+static BetterSimMovieRecorder *BetterSimRecorderOf(AVCaptureOutput *output) {
+    @synchronized (output) {
+        return objc_getAssociatedObject(output, BetterSimRecorderKey);
+    }
+}
+
+/// A recording ends when its session stops, or when the camera or the output is taken out of it.
+static void BetterSimFinishRecordings(AVCaptureSession *session) {
+    for (AVCaptureOutput *output in session.outputs) [BetterSimRecorderOf(output) finish];
+}
+
+static BOOL BetterSimIsRunning(AVCaptureSession *session) {
+    return [objc_getAssociatedObject(session, BetterSimRunningKey) boolValue];
+}
+
 static void BetterSimSetRunning(AVCaptureSession *session, BOOL running) {
-    BOOL wasRunning = [objc_getAssociatedObject(session, BetterSimRunningKey) boolValue];
-    if (wasRunning == running) return;
+    if (BetterSimIsRunning(session) == running) return;
+    if (!running) BetterSimFinishRecordings(session);
     [session willChangeValueForKey:@"running"];
     objc_setAssociatedObject(session, BetterSimRunningKey, @(running), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [session didChangeValueForKey:@"running"];
@@ -617,18 +649,50 @@ static CGImageRef BetterSimCopyShaped(CGImageRef image, CGFloat zoom, BOOL portr
     return CGImageCreateWithImageInRect(image, crop);
 }
 
-static CVPixelBufferRef BetterSimCopyPixelBuffer(CGImageRef image, OSType format, BOOL mirrored) {
+static CGColorSpaceRef BetterSimColorSpace(void) {
+    static CGColorSpaceRef space;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); });
+    return space;
+}
+
+static BOOL BetterSimIsPortrait(BetterSimConnection *connection) {
+    long angle = lround(connection.rotation) % 360;
+    return angle == 90 || angle == 270;
+}
+
+/// Frames keep the camera's full size when they're zoomed or turned to portrait, as a phone's do.
+static CMVideoDimensions BetterSimSize(BOOL portrait) {
+    return portrait ? (CMVideoDimensions){BetterSimHeight, BetterSimWidth} : (CMVideoDimensions){BetterSimWidth, BetterSimHeight};
+}
+
+static CVPixelBufferRef BetterSimCopyPixelBuffer(CGImageRef image, CMVideoDimensions size, OSType format, BOOL mirrored) {
     static CIContext *context;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ context = [CIContext contextWithOptions:@{kCIContextWorkingColorSpace: (__bridge id)CGColorSpaceCreateWithName(kCGColorSpaceSRGB)}]; });
-    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    dispatch_once(&once, ^{ context = [CIContext contextWithOptions:@{kCIContextWorkingColorSpace: (__bridge id)BetterSimColorSpace()}]; });
+    size_t width = (size_t)size.width, height = (size_t)size.height;
     NSDictionary *attributes = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferCGImageCompatibilityKey: @YES, (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES};
     CVPixelBufferRef buffer = NULL;
     if (CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, (__bridge CFDictionaryRef)attributes, &buffer) != kCVReturnSuccess) return NULL;
     CIImage *source = [CIImage imageWithCGImage:image];
+    CGFloat scaleX = (CGFloat)width / CGImageGetWidth(image), scaleY = (CGFloat)height / CGImageGetHeight(image);
+    if (scaleX != 1 || scaleY != 1) source = [source.imageByClampingToExtent imageByApplyingTransform:CGAffineTransformMakeScale(scaleX, scaleY)];
     if (mirrored) source = [source imageByApplyingTransform:CGAffineTransformMake(-1, 0, 0, 1, width, 0)];
-    [context render:source toCVPixelBuffer:buffer];
+    [context render:source toCVPixelBuffer:buffer bounds:CGRectMake(0, 0, width, height) colorSpace:BetterSimColorSpace()];
     return buffer;
+}
+
+/// The same for photos, which are images.
+static CGImageRef BetterSimCopyResized(CGImageRef image, CMVideoDimensions size, BOOL mirrored) {
+    if (!mirrored && CGImageGetWidth(image) == (size_t)size.width && CGImageGetHeight(image) == (size_t)size.height) return CGImageRetain(image);
+    CGContextRef context = CGBitmapContextCreate(NULL, (size_t)size.width, (size_t)size.height, 8, 0, BetterSimColorSpace(), (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+    if (!context) return CGImageRetain(image);
+    if (mirrored) CGContextConcatCTM(context, CGAffineTransformMake(-1, 0, 0, 1, size.width, 0));
+    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+    CGContextDrawImage(context, CGRectMake(0, 0, size.width, size.height), image);
+    CGImageRef resized = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    return resized;
 }
 
 static CMSampleBufferRef BetterSimCopySampleBuffer(CVPixelBufferRef buffer) {
@@ -638,12 +702,25 @@ static CMSampleBufferRef BetterSimCopySampleBuffer(CVPixelBufferRef buffer) {
     CMSampleBufferRef sample = NULL;
     CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, buffer, description, &timing, &sample);
     CFRelease(description);
+    if (!sample) return NULL;
+    CMSetAttachment(sample, kCGImagePropertyExifDictionary, (__bridge CFDictionaryRef)BetterSimExif(), kCMAttachmentMode_ShouldPropagate);
+    // The picture never shakes, and VisionKit's scanner only reads steady ones.
+    CMSetAttachment(sample, CFSTR("SceneStabilityMetric"), (__bridge CFNumberRef)@1.0, kCMAttachmentMode_ShouldPropagate);
     return sample;
 }
 
 static OSType BetterSimPixelFormat(NSDictionary *settings) {
     NSNumber *format = settings[(id)kCVPixelBufferPixelFormatTypeKey];
     return format ? format.unsignedIntValue : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+}
+
+/// The size of a video data output's frames: its own, if the app asked for one, or the camera's.
+static CMVideoDimensions BetterSimFrameSize(AVCaptureVideoDataOutput *output) {
+    NSDictionary *settings = objc_getAssociatedObject(output, BetterSimSettingsKey);
+    int32_t width = [settings[(id)kCVPixelBufferWidthKey] intValue], height = [settings[(id)kCVPixelBufferHeightKey] intValue];
+    BOOL standard = (width == BetterSimWidth && height == BetterSimHeight) || (width == BetterSimHeight && height == BetterSimWidth);
+    if (width > 0 && height > 0 && !standard) return (CMVideoDimensions){width, height};
+    return BetterSimSize(BetterSimIsPortrait(BetterSimConnectionFor(output, NO)));
 }
 
 static void BetterSimFeed(AVCaptureVideoDataOutput *output, CGImageRef frame, BetterSimCaptureDevice *device) {
@@ -655,9 +732,12 @@ static void BetterSimFeed(AVCaptureVideoDataOutput *output, CGImageRef frame, Be
         objc_setAssociatedObject(output, BetterSimBusyKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     BetterSimConnection *connection = BetterSimConnectionFor(output, NO);
-    long angle = lround(connection.rotation) % 360;
-    CGImageRef shaped = BetterSimCopyShaped(frame, device.videoZoomFactor, angle == 90 || angle == 270);
-    CVPixelBufferRef buffer = BetterSimCopyPixelBuffer(shaped, BetterSimPixelFormat(output.videoSettings), connection.isVideoMirrored);
+    if (!connection.isEnabled) {
+        @synchronized (output) { objc_setAssociatedObject(output, BetterSimBusyKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        return;
+    }
+    CGImageRef shaped = BetterSimCopyShaped(frame, device.videoZoomFactor, BetterSimIsPortrait(connection));
+    CVPixelBufferRef buffer = BetterSimCopyPixelBuffer(shaped, BetterSimFrameSize(output), BetterSimPixelFormat(output.videoSettings), connection.isVideoMirrored);
     CGImageRelease(shaped);
     CMSampleBufferRef sample = buffer ? BetterSimCopySampleBuffer(buffer) : NULL;
     if (buffer) CVPixelBufferRelease(buffer);
@@ -839,6 +919,94 @@ static void BetterSimScan(AVCaptureMetadataOutput *output, CGImageRef frame, Bet
     });
 }
 
+#pragma mark - Movies
+
+static BOOL BetterSimHasMicrophone(AVCaptureSession *session) {
+    for (AVCaptureInput *input in session.inputs) {
+        if ([input isKindOfClass:AVCaptureDeviceInput.class] && ![input isKindOfClass:BetterSimDeviceInput.class]
+            && [[(AVCaptureDeviceInput *)input device] hasMediaType:AVMediaTypeAudio]) return YES;
+    }
+    return NO;
+}
+
+static void BetterSimRecord(AVCaptureMovieFileOutput *output, CGImageRef frame, BetterSimCaptureDevice *device) {
+    BetterSimMovieRecorder *recorder = BetterSimRecorderOf(output);
+    if (!recorder) return;
+    BetterSimConnection *connection = BetterSimConnectionFor(output, NO);
+    // A movie keeps the shape it started with, even if the app turns the connection meanwhile.
+    CMVideoDimensions size = recorder.size;
+    CGImageRef shaped = BetterSimCopyShaped(frame, device.videoZoomFactor, size.height > size.width);
+    CVPixelBufferRef buffer = BetterSimCopyPixelBuffer(shaped, size, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, connection.isVideoMirrored);
+    CGImageRelease(shaped);
+    if (!buffer) return;
+    [recorder append:buffer time:CMClockGetTime(CMClockGetHostTimeClock())];
+    CVPixelBufferRelease(buffer);
+}
+
+static void BetterSimStartRecording(AVCaptureMovieFileOutput *output, NSURL *url, id<AVCaptureFileOutputRecordingDelegate> delegate) {
+    if (!url.isFileURL) [NSException raise:NSInvalidArgumentException format:@"The output file URL has to be a file URL."];
+    AVCaptureSession *session = BetterSimSessionOf(output);
+    // Starting a new file ends the one before it.
+    [BetterSimRecorderOf(output) finish];
+    BetterSimConnection *connection = BetterSimConnectionFor(output, NO);
+    BetterSimMovieRecorder *recorder = [[BetterSimMovieRecorder alloc] initWithURL:url size:BetterSimSize(BetterSimIsPortrait(connection))
+                                                                          settings:objc_getAssociatedObject(output, BetterSimMovieSettingsKey)
+                                                                             sound:BetterSimHasMicrophone(session) metadata:output.metadata];
+    recorder.maxDuration = output.maxRecordedDuration;
+    recorder.maxFileSize = output.maxRecordedFileSize;
+    NSArray<AVCaptureConnection *> *connections = @[connection];
+    recorder.started = ^(CMTime time) {
+        if (@available(iOS 18.2, *)) {
+            if ([delegate respondsToSelector:@selector(captureOutput:didStartRecordingToOutputFileAtURL:startPTS:fromConnections:)]) {
+                return [delegate captureOutput:output didStartRecordingToOutputFileAtURL:url startPTS:time fromConnections:connections];
+            }
+        }
+        if ([delegate respondsToSelector:@selector(captureOutput:didStartRecordingToOutputFileAtURL:fromConnections:)]) {
+            [delegate captureOutput:output didStartRecordingToOutputFileAtURL:url fromConnections:connections];
+        }
+    };
+    recorder.pauseChanged = ^(BOOL paused) {
+        if (@available(iOS 18.0, *)) {
+            if (paused && [delegate respondsToSelector:@selector(captureOutput:didPauseRecordingToOutputFileAtURL:fromConnections:)]) {
+                [delegate captureOutput:output didPauseRecordingToOutputFileAtURL:url fromConnections:connections];
+            } else if (!paused && [delegate respondsToSelector:@selector(captureOutput:didResumeRecordingToOutputFileAtURL:fromConnections:)]) {
+                [delegate captureOutput:output didResumeRecordingToOutputFileAtURL:url fromConnections:connections];
+            }
+        }
+    };
+    __weak BetterSimMovieRecorder *weakRecorder = recorder;
+    recorder.finished = ^(NSError *error) {
+        @synchronized (output) {
+            if (objc_getAssociatedObject(output, BetterSimRecorderKey) == weakRecorder) objc_setAssociatedObject(output, BetterSimRecorderKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        [delegate captureOutput:output didFinishRecordingToOutputFileAtURL:url fromConnections:connections error:error];
+    };
+    @synchronized (output) { objc_setAssociatedObject(output, BetterSimRecorderKey, recorder, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    if (!BetterSimIsRunning(session)) [recorder finish];
+}
+
+/// Apps that write movies themselves often wait for sound before they start, so a microphone they added is silent
+/// rather than missing.
+static void BetterSimFeedSilence(AVCaptureAudioDataOutput *output) {
+    id<AVCaptureAudioDataOutputSampleBufferDelegate> delegate = output.sampleBufferDelegate;
+    dispatch_queue_t queue = output.sampleBufferCallbackQueue;
+    AVCaptureConnection *connection = [output connectionWithMediaType:AVMediaTypeAudio];
+    if (!delegate || !queue || !connection || ![delegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) return;
+    CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+    NSValue *last = objc_getAssociatedObject(output, BetterSimSoundTimeKey);
+    CMTime start = last ? last.CMTimeValue : now;
+    // After a pause, sound picks up from now instead of catching up.
+    if (CMTimeGetSeconds(CMTimeSubtract(now, start)) > 1) start = now;
+    CMItemCount frames = (CMItemCount)(CMTimeGetSeconds(CMTimeSubtract(now, start)) * BetterSimSampleRate);
+    objc_setAssociatedObject(output, BetterSimSoundTimeKey, [NSValue valueWithCMTime:CMTimeAdd(start, CMTimeMake(frames, BetterSimSampleRate))], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CMSampleBufferRef silence = BetterSimCopySilence(start, frames);
+    if (!silence) return;
+    dispatch_async(queue, ^{
+        [delegate captureOutput:output didOutputSampleBuffer:silence fromConnection:connection];
+        CFRelease(silence);
+    });
+}
+
 static void BetterSimDeliver(CGImageRef frame) {
     static atomic_bool previewPending;
     for (AVCaptureSession *session in BetterSimSessions()) {
@@ -847,6 +1015,8 @@ static void BetterSimDeliver(CGImageRef frame) {
         for (AVCaptureOutput *output in session.outputs) {
             if ([output isKindOfClass:AVCaptureVideoDataOutput.class]) BetterSimFeed((AVCaptureVideoDataOutput *)output, frame, device);
             if ([output isKindOfClass:AVCaptureMetadataOutput.class]) BetterSimScan((AVCaptureMetadataOutput *)output, frame, device);
+            if ([output isKindOfClass:AVCaptureMovieFileOutput.class]) BetterSimRecord((AVCaptureMovieFileOutput *)output, frame, device);
+            if ([output isKindOfClass:AVCaptureAudioDataOutput.class]) BetterSimFeedSilence((AVCaptureAudioDataOutput *)output);
         }
     }
     // Previews are drawn on the main thread, and skip a frame rather than queue up behind a busy one.
@@ -941,7 +1111,7 @@ static NSData *BetterSimEncode(CGImageRef image, AVCapturePhotoSettings *setting
         NSMutableData *data = [NSMutableData data];
         CGImageDestinationRef destination = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, (__bridge CFStringRef)type.identifier, 1, NULL);
         if (!destination) continue;
-        CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality: quality, (id)kCGImagePropertyOrientation: @1});
+        CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality: quality, (id)kCGImagePropertyOrientation: @1, (id)kCGImagePropertyExifDictionary: BetterSimExif()});
         BOOL written = CGImageDestinationFinalize(destination);
         CFRelease(destination);
         if (written) return data;
@@ -953,7 +1123,11 @@ static void BetterSimCapturePhoto(AVCapturePhotoOutput *output, AVCapturePhotoSe
     AVCaptureSession *session = BetterSimSessionOf(output);
     BetterSimCaptureDevice *device = BetterSimDeviceOf(session);
     CGImageRef latest = BetterSimCopyLatest();
-    CGImageRef image = latest ? BetterSimCopyShaped(latest, device.videoZoomFactor, NO) : NULL;
+    BetterSimConnection *connection = BetterSimConnectionFor(output, NO);
+    BOOL portrait = BetterSimIsPortrait(connection);
+    CGImageRef shaped = latest ? BetterSimCopyShaped(latest, device.videoZoomFactor, portrait) : NULL;
+    CGImageRef image = shaped ? BetterSimCopyResized(shaped, BetterSimSize(portrait), connection.isVideoMirrored) : NULL;
+    if (shaped) CGImageRelease(shaped);
     if (latest) CGImageRelease(latest);
     BetterSimResolvedSettings *resolved = BetterSimMake(BetterSimResolvedSettings.class);
     resolved.identifier = settings.uniqueID;
@@ -965,7 +1139,7 @@ static void BetterSimCapturePhoto(AVCapturePhotoOutput *output, AVCapturePhotoSe
     if (image) {
         photo.image = image;
         if (settings.format[(id)kCVPixelBufferPixelFormatTypeKey]) {
-            CVPixelBufferRef buffer = BetterSimCopyPixelBuffer(image, [settings.format[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue], NO);
+            CVPixelBufferRef buffer = BetterSimCopyPixelBuffer(image, resolved.dimensions, [settings.format[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue], NO);
             photo.buffer = buffer;
             if (buffer) CVPixelBufferRelease(buffer);
         } else {
@@ -1101,6 +1275,7 @@ static void BetterSimInstallSession(void) {
     });
     __block IMP removeInput = BetterSimReplace(session, @selector(removeInput:), ^(AVCaptureSession *self, AVCaptureInput *input) {
         if ([input isKindOfClass:BetterSimDeviceInput.class]) {
+            BetterSimFinishRecordings(self);
             @synchronized (self) { [BetterSimInputs(self) removeObject:input]; }
             return;
         }
@@ -1122,6 +1297,11 @@ static void BetterSimInstallSession(void) {
         BetterSimSetWeak(output, BetterSimSessionKey, self);
         ((void (*)(id, SEL, id))addOutputWithNoConnections)(self, @selector(addOutputWithNoConnections:), output);
     });
+    __block IMP removeOutput = BetterSimReplace(session, @selector(removeOutput:), ^(AVCaptureSession *self, AVCaptureOutput *output) {
+        [BetterSimRecorderOf(output) finish];
+        ((void (*)(id, SEL, id))removeOutput)(self, @selector(removeOutput:), output);
+        if (BetterSimSessionOf(output) == self) BetterSimSetWeak(output, BetterSimSessionKey, nil);
+    });
     __block IMP canAddOutput = BetterSimReplace(session, @selector(canAddOutput:), ^BOOL(AVCaptureSession *self, AVCaptureOutput *output) {
         if (BetterSimUsesCamera(self) && ![self.outputs containsObject:output]) return YES;
         return ((BOOL (*)(id, SEL, id))canAddOutput)(self, @selector(canAddOutput:), output);
@@ -1131,11 +1311,12 @@ static void BetterSimInstallSession(void) {
         ((void (*)(id, SEL))start)(self, @selector(startRunning));
     });
     __block IMP stop = BetterSimReplace(session, @selector(stopRunning), ^(AVCaptureSession *self) {
-        if (BetterSimUsesCamera(self)) return BetterSimSetRunning(self, NO);
+        // An app may take its camera out first. The session still has to stop, or the Mac's camera would stay on.
+        if (BetterSimUsesCamera(self) || BetterSimIsRunning(self)) return BetterSimSetRunning(self, NO);
         ((void (*)(id, SEL))stop)(self, @selector(stopRunning));
     });
     __block IMP running = BetterSimReplace(session, @selector(isRunning), ^BOOL(AVCaptureSession *self) {
-        if (BetterSimUsesCamera(self) && !BETTERSIM_INTERNAL) return [objc_getAssociatedObject(self, BetterSimRunningKey) boolValue];
+        if (BetterSimUsesCamera(self) && !BETTERSIM_INTERNAL) return BetterSimIsRunning(self);
         return ((BOOL (*)(id, SEL))running)(self, @selector(isRunning));
     });
     __block IMP interrupted = BetterSimReplace(session, @selector(isInterrupted), ^BOOL(AVCaptureSession *self) {
@@ -1156,14 +1337,20 @@ static void BetterSimInstallSession(void) {
     });
 }
 
+/// Whether an output gets the pretend camera's frames. Those for sound keep the connection they have.
+static BOOL BetterSimShowsPictures(AVCaptureOutput *output) {
+    return ![output isKindOfClass:AVCaptureAudioDataOutput.class] && BetterSimUsesCamera(BetterSimSessionOf(output));
+}
+
 static void BetterSimInstallOutputs(void) {
     __block IMP connection = BetterSimReplace(AVCaptureOutput.class, @selector(connectionWithMediaType:), ^AVCaptureConnection *(AVCaptureOutput *self, AVMediaType type) {
-        if (!BETTERSIM_INTERNAL && BetterSimUsesCamera(BetterSimSessionOf(self)) && [type isEqualToString:AVMediaTypeVideo]) return BetterSimConnectionFor(self, NO);
+        if (!BETTERSIM_INTERNAL && [type isEqualToString:AVMediaTypeVideo] && BetterSimShowsPictures(self)) return BetterSimConnectionFor(self, NO);
         return ((id (*)(id, SEL, id))connection)(self, @selector(connectionWithMediaType:), type);
     });
     __block IMP connections = BetterSimReplace(AVCaptureOutput.class, @selector(connections), ^NSArray *(AVCaptureOutput *self) {
-        if (!BETTERSIM_INTERNAL && BetterSimUsesCamera(BetterSimSessionOf(self))) return @[BetterSimConnectionFor(self, NO)];
-        return ((NSArray *(*)(id, SEL))connections)(self, @selector(connections));
+        NSArray *real = ((NSArray *(*)(id, SEL))connections)(self, @selector(connections)) ?: @[];
+        if (BETTERSIM_INTERNAL || !BetterSimShowsPictures(self)) return real;
+        return [@[BetterSimConnectionFor(self, NO)] arrayByAddingObjectsFromArray:real];
     });
 
     Class video = AVCaptureVideoDataOutput.class;
@@ -1172,7 +1359,15 @@ static void BetterSimInstallOutputs(void) {
         @try { ((void (*)(id, SEL, id))setSettings)(self, @selector(setVideoSettings:), settings); } @catch (NSException *exception) {}
     });
     __block IMP settings = BetterSimReplace(video, @selector(videoSettings), ^NSDictionary *(AVCaptureVideoDataOutput *self) {
-        return objc_getAssociatedObject(self, BetterSimSettingsKey) ?: ((id (*)(id, SEL))settings)(self, @selector(videoSettings));
+        NSDictionary *chosen = objc_getAssociatedObject(self, BetterSimSettingsKey) ?: ((id (*)(id, SEL))settings)(self, @selector(videoSettings));
+        if (BETTERSIM_INTERNAL || !BetterSimUsesCamera(BetterSimSessionOf(self))) return chosen;
+        // A connected output also says how big its frames are.
+        NSMutableDictionary *full = [NSMutableDictionary dictionaryWithDictionary:chosen ?: @{}];
+        CMVideoDimensions size = BetterSimFrameSize(self);
+        full[(id)kCVPixelBufferWidthKey] = @(size.width);
+        full[(id)kCVPixelBufferHeightKey] = @(size.height);
+        full[(id)kCVPixelBufferPixelFormatTypeKey] = @(BetterSimPixelFormat(chosen));
+        return full;
     });
     __block IMP formats = BetterSimReplace(video, @selector(availableVideoCVPixelFormatTypes), ^NSArray *(AVCaptureVideoDataOutput *self) {
         NSArray *real = ((NSArray *(*)(id, SEL))formats)(self, @selector(availableVideoCVPixelFormatTypes));
@@ -1180,7 +1375,8 @@ static void BetterSimInstallOutputs(void) {
     });
     __block IMP recommended = BetterSimReplace(video, @selector(recommendedVideoSettingsForAssetWriterWithOutputFileType:), ^NSDictionary *(AVCaptureVideoDataOutput *self, AVFileType type) {
         NSDictionary *real = ((NSDictionary *(*)(id, SEL, id))recommended)(self, @selector(recommendedVideoSettingsForAssetWriterWithOutputFileType:), type);
-        return real ?: @{AVVideoCodecKey: AVVideoCodecTypeH264, AVVideoWidthKey: @(BetterSimWidth), AVVideoHeightKey: @(BetterSimHeight)};
+        CMVideoDimensions size = BetterSimFrameSize(self);
+        return real ?: @{AVVideoCodecKey: AVVideoCodecTypeH264, AVVideoWidthKey: @(size.width), AVVideoHeightKey: @(size.height)};
     });
 
     Class photo = AVCapturePhotoOutput.class;
@@ -1224,6 +1420,112 @@ static void BetterSimInstallOutputs(void) {
         NSArray *real = ((NSArray *(*)(id, SEL))previewFormats)(self, @selector(availablePreviewPhotoPixelFormatTypes));
         return real.count ? real : @[@(kCVPixelFormatType_32BGRA)];
     });
+}
+
+static void BetterSimInstallMovies(void) {
+    Class movie = AVCaptureMovieFileOutput.class;
+    __block IMP start = BetterSimReplace(movie, @selector(startRecordingToOutputFileURL:recordingDelegate:), ^(AVCaptureMovieFileOutput *self, NSURL *url, id<AVCaptureFileOutputRecordingDelegate> delegate) {
+        if (BetterSimUsesCamera(BetterSimSessionOf(self))) return BetterSimStartRecording(self, url, delegate);
+        ((void (*)(id, SEL, id, id))start)(self, @selector(startRecordingToOutputFileURL:recordingDelegate:), url, delegate);
+    });
+    __block IMP stop = BetterSimReplace(movie, @selector(stopRecording), ^(AVCaptureMovieFileOutput *self) {
+        BetterSimMovieRecorder *recorder = BetterSimRecorderOf(self);
+        if (recorder || BetterSimUsesCamera(BetterSimSessionOf(self))) return [recorder finish];
+        ((void (*)(id, SEL))stop)(self, @selector(stopRecording));
+    });
+    __block IMP recording = BetterSimReplace(movie, @selector(isRecording), ^BOOL(AVCaptureMovieFileOutput *self) {
+        return BetterSimRecorderOf(self) != nil || ((BOOL (*)(id, SEL))recording)(self, @selector(isRecording));
+    });
+    __block IMP url = BetterSimReplace(movie, @selector(outputFileURL), ^NSURL *(AVCaptureMovieFileOutput *self) {
+        return BetterSimRecorderOf(self).url ?: ((id (*)(id, SEL))url)(self, @selector(outputFileURL));
+    });
+    __block IMP duration = BetterSimReplace(movie, @selector(recordedDuration), ^CMTime(AVCaptureMovieFileOutput *self) {
+        BetterSimMovieRecorder *recorder = BetterSimRecorderOf(self);
+        return recorder ? recorder.duration : ((CMTime (*)(id, SEL))duration)(self, @selector(recordedDuration));
+    });
+    __block IMP fileSize = BetterSimReplace(movie, @selector(recordedFileSize), ^int64_t(AVCaptureMovieFileOutput *self) {
+        BetterSimMovieRecorder *recorder = BetterSimRecorderOf(self);
+        return recorder ? recorder.fileSize : ((int64_t (*)(id, SEL))fileSize)(self, @selector(recordedFileSize));
+    });
+    if (@available(iOS 18.0, *)) {
+        __block IMP isPaused = BetterSimReplace(movie, @selector(isRecordingPaused), ^BOOL(AVCaptureMovieFileOutput *self) {
+            BetterSimMovieRecorder *recorder = BetterSimRecorderOf(self);
+            return recorder ? recorder.paused : ((BOOL (*)(id, SEL))isPaused)(self, @selector(isRecordingPaused));
+        });
+        __block IMP pause = BetterSimReplace(movie, @selector(pauseRecording), ^(AVCaptureMovieFileOutput *self) {
+            BetterSimMovieRecorder *recorder = BetterSimRecorderOf(self);
+            if (!recorder) return ((void (*)(id, SEL))pause)(self, @selector(pauseRecording));
+            [recorder setPausedAndReport:YES];
+        });
+        __block IMP resume = BetterSimReplace(movie, @selector(resumeRecording), ^(AVCaptureMovieFileOutput *self) {
+            BetterSimMovieRecorder *recorder = BetterSimRecorderOf(self);
+            if (!recorder) return ((void (*)(id, SEL))resume)(self, @selector(resumeRecording));
+            [recorder setPausedAndReport:NO];
+        });
+    }
+
+    __block IMP codecs = BetterSimReplace(movie, @selector(availableVideoCodecTypes), ^NSArray *(AVCaptureMovieFileOutput *self) {
+        NSArray *real = ((NSArray *(*)(id, SEL))codecs)(self, @selector(availableVideoCodecTypes));
+        return real.count ? real : @[AVVideoCodecTypeHEVC, AVVideoCodecTypeH264];
+    });
+    __block IMP setSettings = BetterSimReplace(movie, @selector(setOutputSettings:forConnection:), ^(AVCaptureMovieFileOutput *self, NSDictionary *settings, AVCaptureConnection *connection) {
+        if (![connection isKindOfClass:BetterSimConnection.class]) return ((void (*)(id, SEL, id, id))setSettings)(self, @selector(setOutputSettings:forConnection:), settings, connection);
+        objc_setAssociatedObject(self, BetterSimMovieSettingsKey, settings, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    });
+    __block IMP settings = BetterSimReplace(movie, @selector(outputSettingsForConnection:), ^NSDictionary *(AVCaptureMovieFileOutput *self, AVCaptureConnection *connection) {
+        if (![connection isKindOfClass:BetterSimConnection.class]) return ((id (*)(id, SEL, id))settings)(self, @selector(outputSettingsForConnection:), connection);
+        return objc_getAssociatedObject(self, BetterSimMovieSettingsKey) ?: @{AVVideoCodecKey: AVVideoCodecTypeH264};
+    });
+    __block IMP keys = BetterSimReplace(movie, @selector(supportedOutputSettingsKeysForConnection:), ^NSArray *(AVCaptureMovieFileOutput *self, AVCaptureConnection *connection) {
+        if (![connection isKindOfClass:BetterSimConnection.class]) return ((id (*)(id, SEL, id))keys)(self, @selector(supportedOutputSettingsKeysForConnection:), connection);
+        return @[AVVideoCodecKey, AVVideoCompressionPropertiesKey];
+    });
+    __block IMP recordsChanges = BetterSimReplace(movie, @selector(recordsVideoOrientationAndMirroringChangesAsMetadataTrackForConnection:), ^BOOL(AVCaptureMovieFileOutput *self, AVCaptureConnection *connection) {
+        if ([connection isKindOfClass:BetterSimConnection.class]) return NO;
+        return ((BOOL (*)(id, SEL, id))recordsChanges)(self, @selector(recordsVideoOrientationAndMirroringChangesAsMetadataTrackForConnection:), connection);
+    });
+    __block IMP setRecordsChanges = BetterSimReplace(movie, @selector(setRecordsVideoOrientationAndMirroringChanges:asMetadataTrackForConnection:), ^(AVCaptureMovieFileOutput *self, BOOL records, AVCaptureConnection *connection) {
+        if ([connection isKindOfClass:BetterSimConnection.class]) return;
+        ((void (*)(id, SEL, BOOL, id))setRecordsChanges)(self, @selector(setRecordsVideoOrientationAndMirroringChanges:asMetadataTrackForConnection:), records, connection);
+    });
+}
+
+/// The newest barcode detectors find nothing in the Simulator, so barcode requests from the app or VisionKit run with
+/// the one that does. See BetterSimDetectBarcodes. Vision makes requests of its own while one is set up, so they're
+/// only changed right before they run.
+static void BetterSimPrepareBarcodes(NSArray<VNRequest *> *requests) {
+    for (VNRequest *request in requests) {
+        if (![request isKindOfClass:VNDetectBarcodesRequest.class] || request.revision <= 2) continue;
+        request.revision = 2;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        request.usesCPUOnly = YES;
+#pragma clang diagnostic pop
+    }
+}
+
+static void BetterSimInstallVision(void) {
+    if (![VNDetectBarcodesRequest.supportedRevisions containsIndex:2]) return;
+    __block IMP perform = BetterSimReplace(VNImageRequestHandler.class, @selector(performRequests:error:), ^BOOL(VNImageRequestHandler *self, NSArray<VNRequest *> *requests, NSError * __autoreleasing *error) {
+        BetterSimPrepareBarcodes(requests);
+        return ((BOOL (*)(id, SEL, id, NSError **))perform)(self, @selector(performRequests:error:), requests, error);
+    });
+    for (NSString *name in @[@"performRequests:onCVPixelBuffer:error:", @"performRequests:onCVPixelBuffer:orientation:error:", @"performRequests:onCMSampleBuffer:error:",
+                             @"performRequests:onCMSampleBuffer:orientation:error:", @"performRequests:onCGImage:error:", @"performRequests:onCGImage:orientation:error:",
+                             @"performRequests:onCIImage:error:", @"performRequests:onCIImage:orientation:error:"]) {
+        SEL selector = NSSelectorFromString(name);
+        if ([name containsString:@"orientation"]) {
+            __block IMP original = BetterSimReplace(VNSequenceRequestHandler.class, selector, ^BOOL(id self, NSArray *requests, const void *image, uint32_t orientation, NSError * __autoreleasing *error) {
+                BetterSimPrepareBarcodes(requests);
+                return ((BOOL (*)(id, SEL, id, const void *, uint32_t, NSError **))original)(self, selector, requests, image, orientation, error);
+            });
+        } else {
+            __block IMP original = BetterSimReplace(VNSequenceRequestHandler.class, selector, ^BOOL(id self, NSArray *requests, const void *image, NSError * __autoreleasing *error) {
+                BetterSimPrepareBarcodes(requests);
+                return ((BOOL (*)(id, SEL, id, const void *, NSError **))original)(self, selector, requests, image, error);
+            });
+        }
+    }
 }
 
 static void BetterSimInstallScanning(void) {
@@ -1348,6 +1650,13 @@ static void BetterSimInstallPreview(void) {
     });
 }
 
+/// VisionKit's DataScannerViewController runs on an ordinary capture session, so it works with the pretend camera once
+/// it stops ruling out the Simulator. Apps that don't use VisionKit don't have the class.
+static void BetterSimInstallDataScanner(void) {
+    Class bridge = NSClassFromString(@"VKDataScannerViewControllerBridge");
+    if (bridge) BetterSimReplaceClassMethod(bridge, NSSelectorFromString(@"isSupported"), ^BOOL(id cls) { return YES; });
+}
+
 __attribute__((constructor))
 static void BetterSimCameraLoad(void) {
     const char *port = getenv("BETTERSIM_CAMERA_PORT");
@@ -1361,8 +1670,11 @@ static void BetterSimCameraLoad(void) {
         BetterSimInstallDevices();
         BetterSimInstallSession();
         BetterSimInstallOutputs();
+        BetterSimInstallMovies();
         BetterSimInstallScanning();
+        BetterSimInstallVision();
         BetterSimInstallPreview();
+        BetterSimInstallDataScanner();
         NSThread *thread = [[NSThread alloc] initWithBlock:^{ BetterSimStream(); }];
         thread.name = @"local.bettersim.camera";
         thread.qualityOfService = NSQualityOfServiceUserInitiated;

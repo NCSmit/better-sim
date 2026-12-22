@@ -139,7 +139,7 @@ struct SimulatorCameraCard: View {
                 model.toggleCamera()
             }
             .disabled(model.app == nil)
-            .help("Relaunch the app with a camera that shows this. Previews, video frames, photos and code scanning work.")
+            .help("Relaunch the app with a camera that shows this. Previews, video frames, photos, movies and scanning work.")
             Note(text: "The app is relaunched with a camera that shows this.")
         }
         .onAppear { camera.refreshCameras() }
