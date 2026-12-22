@@ -179,3 +179,7 @@ macOS ties these permissions to the app's signature. `build.sh` signs with your 
 ## Contributing
 
 Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how the code fits together, how to run the tests, and how to remake the images on this page.
+
+## License
+
+BetterSim is available under the [MIT License](LICENSE).
